@@ -329,7 +329,7 @@ def test_doctor_reports_invalid_ida_license(monkeypatch, tmp_path: Path) -> None
     ida_dir = tmp_path / "IDA"
     python_dir = ida_dir / "idalib" / "python"
     python_dir.mkdir(parents=True)
-    idat = ida_dir / "idat"
+    idat = ida_dir / ("idat.exe" if sys.platform == "win32" else "idat")
     idat.write_text("#!/bin/sh\n", encoding="utf-8")
 
     monkeypatch.setattr(doctor, "_candidate_ida_dirs", lambda: [ida_dir])

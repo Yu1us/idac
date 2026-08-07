@@ -21,7 +21,15 @@ from ..paths import (
     idalib_registry_paths,
     idalib_socket_path,
 )
-from .common import atomic_write_json, pid_is_live, read_request_bytes
+from .common import (
+    LocalEndpoint,
+    LocalStreamServer,
+    atomic_write_json,
+    local_endpoint_for_server,
+    local_server_address,
+    pid_is_live,
+    read_request_bytes,
+)
 from .idalib_common import (
     WorkerError,
     bootstrap_idapro,
@@ -108,6 +116,7 @@ class IdaLibService:
         self.run_auto_analysis = run_auto_analysis
         self.python_scope: dict[str, Any] = {}
         self._open = False
+        self.endpoint: LocalEndpoint | None = None
         self.exit_requested = False
         self._started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._open_database()
@@ -125,21 +134,26 @@ class IdaLibService:
         self._open = False
 
     def list_targets(self) -> list[dict[str, Any]]:
+        endpoint = self.endpoint or LocalEndpoint.unix(idalib_socket_path(os.getpid()))
         return [
             build_target_row(
                 pid=os.getpid(),
                 database_path=self.database_path,
-                socket_path=idalib_socket_path(os.getpid()),
+                endpoint=endpoint,
             )
         ]
 
     def _write_registry(self) -> None:
         destination = idalib_registry_path(os.getpid())
+        endpoint = self.endpoint or LocalEndpoint.unix(idalib_socket_path(os.getpid()))
         payload = idalib_registry_payload(
             pid=os.getpid(),
-            socket_path=str(idalib_socket_path(os.getpid())),
+            socket_path=None if endpoint.socket_path is None else str(endpoint.socket_path),
             started_at=self._started_at,
             database_path=self.database_path,
+            transport=endpoint.transport,
+            host=endpoint.host,
+            port=endpoint.port,
         )
         atomic_write_json(destination, payload)
 
@@ -230,7 +244,7 @@ class _IdaLibRequestHandler(socketserver.StreamRequestHandler):
         )
 
     def handle(self) -> None:
-        service = cast("_UnixIdaLibServer", self.server).service
+        service = cast("_LocalIdaLibServer", self.server).service
         try:
             raw = self._read_request()
         except TimeoutError:
@@ -251,7 +265,7 @@ class _IdaLibRequestHandler(socketserver.StreamRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
 
 
-class _UnixIdaLibServer(socketserver.UnixStreamServer):
+class _LocalIdaLibServer(LocalStreamServer):
     allow_reuse_address = True
     request_queue_size = 64
     service: IdaLibService
@@ -264,14 +278,15 @@ def serve(*, database_path: str, run_auto_analysis: bool, ready_fd: int | None =
     with contextlib.suppress(FileNotFoundError):
         socket_path.unlink()
     service: IdaLibService | None = None
-    server: _UnixIdaLibServer | None = None
+    server: _LocalIdaLibServer | None = None
     try:
         service = IdaLibService(
             database_path=database_path,
             run_auto_analysis=run_auto_analysis,
         )
-        server = _UnixIdaLibServer(str(socket_path), _IdaLibRequestHandler)
+        server = _LocalIdaLibServer(local_server_address(socket_path), _IdaLibRequestHandler)
         server.service = service
+        service.endpoint = local_endpoint_for_server(socket_path, server)
         service._write_registry()
         _write_ready(ready_fd, {"ok": True})
         ready_fd = None
@@ -282,8 +297,9 @@ def serve(*, database_path: str, run_auto_analysis: bool, ready_fd: int | None =
     finally:
         if server is not None:
             server.server_close()
-        with contextlib.suppress(FileNotFoundError):
-            socket_path.unlink()
+        if service is not None and service.endpoint is not None and service.endpoint.socket_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                service.endpoint.socket_path.unlink()
         with contextlib.suppress(FileNotFoundError):
             registry_path.unlink()
         if service is not None:

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from .metadata import (
@@ -117,7 +118,11 @@ def hcli_configured_install_dir() -> Path | None:
 
 
 def runtime_dir() -> Path:
-    return _env_path("IDAC_RUNTIME_DIR", Path("/tmp") / BRIDGE_RUNTIME_DIRNAME)
+    if os.name == "nt":
+        default = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / BRIDGE_RUNTIME_DIRNAME / "run"
+    else:
+        default = Path("/tmp") / BRIDGE_RUNTIME_DIRNAME
+    return _env_path("IDAC_RUNTIME_DIR", default)
 
 
 def user_runtime_dir() -> Path:

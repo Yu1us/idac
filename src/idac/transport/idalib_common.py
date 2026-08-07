@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from idac.paths import hcli_configured_install_dir, ida_configured_install_dir
+from idac.transport.common import LocalEndpoint
 
 IDAPRO_IMPORT_ERRORS = (ImportError, ModuleNotFoundError, OSError, RuntimeError, ValueError)
 
@@ -74,7 +75,7 @@ def load_registry(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def build_target_row(*, pid: int, database_path: str, socket_path: str | Path) -> dict[str, Any]:
+def build_target_row(*, pid: int, database_path: str, endpoint: LocalEndpoint) -> dict[str, Any]:
     db = Path(database_path)
     return {
         "backend": "idalib",
@@ -84,7 +85,7 @@ def build_target_row(*, pid: int, database_path: str, socket_path: str | Path) -
         "module": db.stem,
         "active": True,
         "instance_pid": pid,
-        "socket_path": str(socket_path),
+        **endpoint.registry_fields(),
     }
 
 

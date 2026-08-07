@@ -606,6 +606,7 @@ def test_bridge_registry_payload_emits_fixed_contract_fields() -> None:
 
     assert payload == {
         "pid": 7,
+        "transport": "unix",
         "socket_path": "/tmp/idac.sock",
         "plugin_name": "idac_bridge",
         "plugin_version": VERSION,

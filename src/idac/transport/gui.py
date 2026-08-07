@@ -13,7 +13,15 @@ from typing import Any
 from ..metadata import WIRE_PROTOCOL_VERSION
 from ..paths import bridge_registry_paths, bridge_socket_filename, user_runtime_dir
 from ..version import VERSION
-from .common import normalize_timeout, pid_command_line, pid_is_live, recv_all, require_timeout_for_operation
+from .common import (
+    LocalEndpoint,
+    connect_local_socket,
+    normalize_timeout,
+    pid_command_line,
+    pid_is_live,
+    recv_all,
+    require_timeout_for_operation,
+)
 from .schema import RequestEnvelope, response_ok
 
 TRANSIENT_SOCKET_ERRNOS = {
@@ -55,7 +63,7 @@ class BridgeInstance:
     """A single live GUI bridge instance discovered from the registry."""
 
     pid: int
-    socket_path: Path
+    socket_path: Path | None
     registry_path: Path
     plugin_name: str
     plugin_version: str
@@ -63,6 +71,17 @@ class BridgeInstance:
     instance_id: str | None = None
     state: str = "ready"
     meta: dict[str, Any] = field(default_factory=dict)
+    transport: str = "unix"
+    host: str | None = None
+    port: int | None = None
+
+    @property
+    def endpoint(self) -> LocalEndpoint:
+        if self.transport == "tcp":
+            return LocalEndpoint.tcp(str(self.host or ""), int(self.port or 0))
+        if self.socket_path is None:
+            raise ValueError("Unix GUI endpoint is missing socket_path")
+        return LocalEndpoint.unix(self.socket_path)
 
 
 class GuiBackend:
@@ -170,7 +189,7 @@ def _load_instance(
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        socket_path = Path(payload["socket_path"])
+        endpoint = LocalEndpoint.from_registry(payload)
         pid = int(payload["pid"])
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
         _append_discovery_warning(
@@ -180,10 +199,10 @@ def _load_instance(
         )
         return None
 
-    if not socket_path.exists():
+    if not endpoint.is_available():
         _append_discovery_warning(
             warnings,
-            f"purged stale GUI bridge registry for pid {pid}: missing socket {socket_path}",
+            f"purged stale GUI bridge registry for pid {pid}: missing endpoint {endpoint.display()}",
             registry_path=path,
         )
         _purge_stale_registry(path)
@@ -195,7 +214,7 @@ def _load_instance(
             f"purged stale GUI bridge registry for pid {pid}: process is not running",
             registry_path=path,
         )
-        _purge_stale_instance_files(registry_path=path, socket_path=socket_path)
+        _purge_stale_instance_files(registry_path=path, socket_path=endpoint.socket_path)
         return None
 
     non_gui_reason = _pid_non_gui_bridge_reason(pid)
@@ -205,12 +224,12 @@ def _load_instance(
             f"purged stale GUI bridge registry for pid {pid}: {non_gui_reason}",
             registry_path=path,
         )
-        _purge_stale_instance_files(registry_path=path, socket_path=socket_path)
+        _purge_stale_instance_files(registry_path=path, socket_path=endpoint.socket_path)
         return None
 
     return BridgeInstance(
         pid=pid,
-        socket_path=socket_path,
+        socket_path=endpoint.socket_path,
         registry_path=path,
         plugin_name=str(payload.get("plugin_name", "idac_bridge")),
         plugin_version=str(payload.get("plugin_version", "0")),
@@ -218,17 +237,20 @@ def _load_instance(
         instance_id=None if payload.get("instance_id") in (None, "") else str(payload.get("instance_id")),
         state=str(payload.get("state") or "ready"),
         meta=payload,
+        transport=endpoint.transport,
+        host=endpoint.host,
+        port=endpoint.port,
     )
 
 
 def _is_stale_instance(instance: BridgeInstance, *, error: OSError | None = None) -> bool:
     """Classify a bridge instance as stale using both pid and socket state."""
 
-    socket_exists = instance.socket_path.exists()
+    endpoint_available = instance.endpoint.is_available()
     pid_live = pid_is_live(instance.pid)
-    if error is not None and error.errno in TRANSIENT_SOCKET_ERRNOS and socket_exists and pid_live:
+    if error is not None and error.errno in TRANSIENT_SOCKET_ERRNOS and endpoint_available and pid_live:
         return False
-    return not socket_exists or not pid_live
+    return not endpoint_available or not pid_live
 
 
 def _ensure_instance_version_match(instance: BridgeInstance) -> None:
@@ -248,18 +270,18 @@ def _validate_instance_status(instance: BridgeInstance, status: dict[str, Any]) 
 
     try:
         status_pid = int(status["pid"])
-        status_socket_path = Path(str(status["socket_path"]))
+        status_endpoint = LocalEndpoint.from_registry(status)
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("bridge_status payload was missing required identity fields") from exc
 
     if status_pid != instance.pid:
         raise StaleBridgeInstanceError(
-            f"GUI bridge pid changed during discovery: registry={instance.pid}, socket={status_pid}"
+            f"GUI bridge pid changed during discovery: registry={instance.pid}, endpoint={status_pid}"
         )
-    if status_socket_path != instance.socket_path:
+    if status_endpoint != instance.endpoint:
         raise StaleBridgeInstanceError(
-            "GUI bridge socket path changed during discovery: "
-            f"registry={instance.socket_path}, socket={status_socket_path}"
+            "GUI bridge endpoint changed during discovery: "
+            f"registry={instance.endpoint.display()}, endpoint={status_endpoint.display()}"
         )
 
     status_instance_id_raw = status.get("instance_id")
@@ -280,7 +302,7 @@ def _validate_instance_status(instance: BridgeInstance, status: dict[str, Any]) 
 
     return BridgeInstance(
         pid=status_pid,
-        socket_path=status_socket_path,
+        socket_path=status_endpoint.socket_path,
         registry_path=instance.registry_path,
         plugin_name=str(status.get("plugin_name", instance.plugin_name)),
         plugin_version=str(status.get("plugin_version", instance.plugin_version)),
@@ -288,6 +310,9 @@ def _validate_instance_status(instance: BridgeInstance, status: dict[str, Any]) 
         instance_id=status_instance_id,
         state=str(status.get("state") or instance.state or "ready"),
         meta={**instance.meta, **status},
+        transport=status_endpoint.transport,
+        host=status_endpoint.host,
+        port=status_endpoint.port,
     )
 
 
@@ -410,6 +435,7 @@ def _normalize_target_row(instance: BridgeInstance, item: dict[str, Any]) -> dic
         "selector": instance_selector,
         "instance_pid": instance.pid,
         "instance_selector": instance_selector,
+        **instance.endpoint.registry_fields(),
     }
 
 
@@ -594,17 +620,15 @@ def _request_payload(request: RequestEnvelope) -> dict[str, Any]:
 
 
 def _socket_request(
-    socket_path: Path,
+    endpoint: LocalEndpoint | Path,
     encoded: bytes,
     *,
     timeout: float | None,
 ) -> list[bytes]:
-    """Perform one request/response round-trip over the GUI bridge socket."""
+    """Perform one request/response round-trip over the GUI bridge endpoint."""
 
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        if timeout is not None:
-            sock.settimeout(timeout)
-        sock.connect(str(socket_path))
+    normalized_endpoint = endpoint if isinstance(endpoint, LocalEndpoint) else LocalEndpoint.unix(endpoint)
+    with connect_local_socket(normalized_endpoint, timeout=timeout) as sock:
         sock.sendall(encoded)
         try:
             sock.shutdown(socket.SHUT_WR)
@@ -642,7 +666,7 @@ def _send_request_to_instance(
     timeout = normalize_timeout(request.timeout)
     for attempt in range(connect_retries):
         try:
-            chunks = _socket_request(instance.socket_path, encoded, timeout=timeout)
+            chunks = _socket_request(instance.endpoint, encoded, timeout=timeout)
             break
         except OSError as exc:
             last_error = exc
@@ -651,7 +675,7 @@ def _send_request_to_instance(
             time.sleep(0.05 * (attempt + 1))
 
     if last_error is not None and not chunks:
-        message = f"Failed to contact IDA GUI bridge pid {instance.pid} at {instance.socket_path}: {last_error}"
+        message = f"Failed to contact IDA GUI bridge pid {instance.pid} at {instance.endpoint.display()}: {last_error}"
         if _is_stale_instance(instance, error=last_error):
             raise StaleBridgeInstanceError(message) from last_error
         raise RuntimeError(message) from last_error

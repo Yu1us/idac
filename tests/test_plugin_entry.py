@@ -87,16 +87,13 @@ def test_plugin_init_reports_bridge_status(monkeypatch) -> None:
 
     plugin._emit_status()
 
-    assert messages == [
+    expected = (
         f"[idac] idac bridge v{VERSION} loaded\n"
         f"[idac] GUI bridge running (v{VERSION}): "
-        "pid=4321, socket=/tmp/idac-bridge-4321.sock, "
-        "registry=/tmp/idac-bridge-4321.json\n",
-        f"[idac] idac bridge v{VERSION} loaded\n"
-        f"[idac] GUI bridge running (v{VERSION}): "
-        "pid=4321, socket=/tmp/idac-bridge-4321.sock, "
-        "registry=/tmp/idac-bridge-4321.json\n",
-    ]
+        f"pid=4321, endpoint={Path('/tmp/idac-bridge-4321.sock')}, "
+        f"registry={Path('/tmp/idac-bridge-4321.json')}\n"
+    )
+    assert messages == [expected, expected]
 
 
 def test_plugin_run_opens_dialog_applies_flags_and_emits_status(monkeypatch) -> None:
@@ -157,8 +154,8 @@ def test_plugin_run_opens_dialog_applies_flags_and_emits_status(monkeypatch) -> 
     assert messages[-1] == (
         f"[idac] idac bridge v{VERSION} loaded\n"
         f"[idac] GUI bridge running (v{VERSION}): "
-        "pid=5555, socket=/tmp/idac-bridge-5555.sock, "
-        "registry=/tmp/idac-bridge-5555.json\n"
+        f"pid=5555, endpoint={Path('/tmp/idac-bridge-5555.sock')}, "
+        f"registry={Path('/tmp/idac-bridge-5555.json')}\n"
     )
 
 

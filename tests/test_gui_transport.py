@@ -575,6 +575,7 @@ def test_pid_is_live_treats_permission_denied_as_live(monkeypatch) -> None:
     def fake_kill(_pid: int, _signal: int) -> None:
         raise PermissionError(errno.EPERM, "Operation not permitted")
 
+    monkeypatch.setattr(common.os, "name", "posix")
     monkeypatch.setattr(common.os, "kill", fake_kill)
 
     assert common.pid_is_live(1234) is True

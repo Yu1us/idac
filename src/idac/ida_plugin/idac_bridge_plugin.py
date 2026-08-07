@@ -95,10 +95,18 @@ class IdacBridgePlugin(idaapi.plugin_t):
     def _emit_status(self) -> None:
         pid = os.getpid()
         state = "running" if self._service is not None else "not running"
+        endpoint = str(socket_path(pid))
+        status_provider = getattr(self._service, "status_snapshot", None)
+        if callable(status_provider):
+            status = status_provider()
+            if status.get("transport") == "tcp":
+                endpoint = f"tcp://{status.get('host')}:{status.get('port')}"
+            elif status.get("socket_path"):
+                endpoint = str(status["socket_path"])
         message = (
             f"[idac] idac bridge v{VERSION} loaded\n"
             f"[idac] GUI bridge {state} (v{VERSION}): "
-            f"pid={pid}, socket={socket_path(pid)}, registry={registry_path(pid)}\n"
+            f"pid={pid}, endpoint={endpoint}, registry={registry_path(pid)}\n"
         )
         idaapi.msg(message)
 

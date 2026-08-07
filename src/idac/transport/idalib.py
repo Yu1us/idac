@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import selectors
@@ -20,8 +21,20 @@ from ..paths import (
     idalib_registry_path,
     idalib_registry_paths,
 )
-from .common import normalize_timeout, pid_command_line, pid_is_live, recv_all, require_timeout_for_operation
-from .idalib_common import build_target_row, load_registry, normalize_database_path
+from .common import (
+    LocalEndpoint,
+    connect_local_socket,
+    normalize_timeout,
+    pid_command_line,
+    pid_is_live,
+    recv_all,
+    require_timeout_for_operation,
+)
+from .idalib_common import (
+    build_target_row,
+    load_registry,
+    normalize_database_path,
+)
 from .schema import RequestEnvelope, response_ok
 
 IDALIB_CONNECT_RETRIES = 3
@@ -42,11 +55,22 @@ IDALIB_STARTUP_HINT = (
 @dataclass(frozen=True)
 class IdaLibInstance:
     pid: int
-    socket_path: Path
+    socket_path: Path | None
     registry_path: Path
     database_path: str
     started_at: str | None
     meta: dict[str, Any]
+    transport: str = "unix"
+    host: str | None = None
+    port: int | None = None
+
+    @property
+    def endpoint(self) -> LocalEndpoint:
+        if self.transport == "tcp":
+            return LocalEndpoint.tcp(str(self.host or ""), int(self.port or 0))
+        if self.socket_path is None:
+            raise ValueError("Unix idalib endpoint is missing socket_path")
+        return LocalEndpoint.unix(self.socket_path)
 
 
 def _timeout_text(timeout: float | None) -> str:
@@ -77,22 +101,25 @@ def _instance_from_registry(path: Path) -> IdaLibInstance | None:
         return None
     try:
         pid = int(payload["pid"])
-        socket_path = Path(str(payload["socket_path"]))
+        endpoint = LocalEndpoint.from_registry(payload)
         database_path = normalize_database_path(str(payload["database_path"]))
     except (KeyError, TypeError, ValueError):
         _purge_instance_files(registry_path=path)
         return None
-    if not pid_is_live(pid) or not socket_path.exists():
-        _purge_instance_files(registry_path=path, socket_path=socket_path)
+    if not pid_is_live(pid) or not endpoint.is_available():
+        _purge_instance_files(registry_path=path, socket_path=endpoint.socket_path)
         return None
     started_at = payload.get("started_at")
     return IdaLibInstance(
         pid=pid,
-        socket_path=socket_path,
+        socket_path=endpoint.socket_path,
         registry_path=path,
         database_path=database_path,
         started_at=None if started_at in (None, "") else str(started_at),
         meta=dict(payload),
+        transport=endpoint.transport,
+        host=endpoint.host,
+        port=endpoint.port,
     )
 
 
@@ -139,20 +166,19 @@ def _has_registry_for_database(database_path: str) -> bool:
 
 
 def _socket_request(
-    socket_path: Path,
+    endpoint: LocalEndpoint | Path,
     payload: dict[str, Any],
     *,
     timeout: float | None,
 ) -> dict[str, Any]:
+    normalized_endpoint = endpoint if isinstance(endpoint, LocalEndpoint) else LocalEndpoint.unix(endpoint)
     encoded = json.dumps(payload).encode("utf-8")
     last_error: OSError | None = None
     for _ in range(IDALIB_CONNECT_RETRIES):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock: socket.socket | None = None
         try:
-            if timeout is not None:
-                sock.settimeout(timeout)
             try:
-                sock.connect(str(socket_path))
+                sock = connect_local_socket(normalized_endpoint, timeout=timeout)
             except TimeoutError:
                 raise
             except OSError as exc:
@@ -182,7 +208,8 @@ def _socket_request(
                 raise RuntimeError("idalib daemon returned a non-object JSON payload")
             return response
         finally:
-            sock.close()
+            if sock is not None:
+                sock.close()
     detail = "idalib daemon is not running" if last_error is None else str(last_error)
     raise RuntimeError(detail)
 
@@ -213,7 +240,7 @@ def _probe_instance(
 ) -> bool:
     try:
         response = _socket_request(
-            instance.socket_path,
+            instance.endpoint,
             {"version": WIRE_PROTOCOL_VERSION, "op": "daemon_status", "params": {}},
             timeout=_probe_timeout(timeout),
         )
@@ -246,7 +273,7 @@ def _build_target_row(instance: IdaLibInstance) -> dict[str, Any]:
     return build_target_row(
         pid=instance.pid,
         database_path=instance.database_path,
-        socket_path=instance.socket_path,
+        endpoint=instance.endpoint,
     )
 
 
@@ -293,6 +320,92 @@ def _read_ready_payload(read_fd: int, *, timeout: float | None) -> dict[str, Any
     return payload
 
 
+def _worker_python_executable() -> str:
+    executable = Path(sys.executable)
+    if os.name == "nt" and executable.name.lower() == "idac.exe":
+        venv_python = executable.with_name("python.exe")
+        if venv_python.exists():
+            return str(venv_python)
+    return str(executable)
+
+
+def _wait_for_registry(
+    proc: subprocess.Popen[str],
+    database_path: str,
+    *,
+    timeout: float | None,
+) -> IdaLibInstance:
+    normalized_database = normalize_database_path(database_path)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        for registry_path in idalib_registry_paths():
+            instance = _instance_from_registry(registry_path)
+            if instance is not None and instance.database_path == normalized_database:
+                return instance
+        if proc.poll() is not None:
+            raise EOFError("idalib daemon exited before publishing its registry")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError()
+        time.sleep(0.05)
+
+
+def _start_windows_daemon_for_database(
+    database_path: str,
+    *,
+    startup_timeout: float | None,
+    run_auto_analysis: bool,
+) -> IdaLibInstance:
+    base_cmd = [
+        _worker_python_executable(),
+        "-m",
+        "idac.transport.idalib_server",
+        "--database",
+        database_path,
+    ]
+    if not run_auto_analysis:
+        base_cmd.append("--no-auto-analysis")
+
+    for attempt in range(IDALIB_STARTUP_ATTEMPTS):
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as stderr_log:
+            proc = subprocess.Popen(
+                base_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_log,
+                text=True,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                instance = _wait_for_registry(proc, database_path, timeout=startup_timeout)
+            except TimeoutError as exc:
+                _terminate_process(proc)
+                raise RuntimeError(
+                    f"timed out after {_timeout_text(startup_timeout)} waiting for idalib daemon "
+                    f"to start for `{database_path}`"
+                ) from exc
+            except EOFError as exc:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.5)
+                stderr_log.seek(0)
+                detail = stderr_log.read().strip()
+                if detail:
+                    raise RuntimeError(_format_startup_failure(database_path, detail)) from exc
+                if attempt + 1 < IDALIB_STARTUP_ATTEMPTS:
+                    continue
+                raise RuntimeError(_format_startup_failure(database_path)) from exc
+            except BaseException:
+                _terminate_process(proc)
+                raise
+            if instance.database_path != database_path:
+                _terminate_process(proc)
+                raise RuntimeError(
+                    f"idalib daemon opened `{instance.database_path}` while `{database_path}` was requested"
+                )
+            return instance
+
+    raise RuntimeError(_format_startup_failure(database_path))
+
+
 def _start_daemon_for_database(
     database_path: str,
     *,
@@ -300,8 +413,14 @@ def _start_daemon_for_database(
     run_auto_analysis: bool,
 ) -> IdaLibInstance:
     ensure_user_runtime_dir()
+    if os.name == "nt":
+        return _start_windows_daemon_for_database(
+            database_path,
+            startup_timeout=startup_timeout,
+            run_auto_analysis=run_auto_analysis,
+        )
     base_cmd = [
-        sys.executable,
+        _worker_python_executable(),
         "-m",
         "idac.transport.idalib_server",
         "--database",
@@ -393,13 +512,33 @@ def _database_start_lock(database_path: str):
     process death, so it cannot go stale.
     """
 
-    import fcntl  # Unix-only, imported lazily so non-idalib platforms can import this module.
-
     ensure_user_runtime_dir()
     fd = os.open(str(idalib_open_lock_path(database_path)), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
     finally:
         # Do not unlink the lock file: another waiter may hold this inode, and a
         # fresh file would defeat the lock. The tiny per-database file is reused.
@@ -479,7 +618,7 @@ class IdaLibBackend:
                     "database": instance.database_path,
                     "already_open": already_open,
                     "pid": instance.pid,
-                    "socket_path": str(instance.socket_path),
+                    **instance.endpoint.registry_fields(),
                 },
                 backend="idalib",
             )
@@ -518,6 +657,6 @@ class IdaLibBackend:
             "params": request.params,
         }
         try:
-            return _socket_request(instance.socket_path, payload, timeout=timeout)
+            return _socket_request(instance.endpoint, payload, timeout=timeout)
         except TimeoutError as exc:
             raise _timeout_error(request.op, timeout) from exc

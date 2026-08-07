@@ -368,5 +368,5 @@ def test_plugin_logs_version_and_status_on_init(monkeypatch) -> None:
     assert result == 2
     assert any(f"idac bridge v{VERSION} loaded" in message for message in messages)
     assert any(f"GUI bridge running (v{VERSION}): pid=4242" in message for message in messages)
-    assert any("/tmp/4242.sock" in message for message in messages)
-    assert any("/tmp/4242.json" in message for message in messages)
+    assert any(str(plugin_module.socket_path(4242)) in message for message in messages)
+    assert any(str(plugin_module.registry_path(4242)) in message for message in messages)

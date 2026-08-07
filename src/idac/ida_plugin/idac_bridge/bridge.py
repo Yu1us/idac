@@ -19,7 +19,14 @@ import ida_kernwin  # type: ignore
 
 from idac.metadata import BRIDGE_PLUGIN_NAME, bridge_registry_payload
 from idac.ops.runtime import IdaOperationError
-from idac.transport.common import atomic_write_json, read_request_bytes
+from idac.transport.common import (
+    LocalEndpoint,
+    LocalStreamServer,
+    atomic_write_json,
+    local_endpoint_for_server,
+    local_server_address,
+    read_request_bytes,
+)
 from idac.transport.dispatch import DispatcherBusyError, DispatcherStoppedError, DispatchMetrics, SerializedDispatcher
 from idac.transport.schema import response_error, response_ok
 from idac.version import VERSION
@@ -138,7 +145,7 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
         )
 
     def handle(self) -> None:
-        service = cast("_ThreadedUnixBridgeServer", self.server).service
+        service = cast("_ThreadedLocalBridgeServer", self.server).service
         try:
             raw = self._read_request()
         except TimeoutError:
@@ -158,7 +165,7 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
         self._write_response(service.dispatch_request(raw))
 
 
-class _ThreadedUnixBridgeServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+class _ThreadedLocalBridgeServer(socketserver.ThreadingMixIn, LocalStreamServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 64
@@ -194,7 +201,8 @@ class BridgeService:
             runner=_run_on_main_thread,
             max_pending=BRIDGE_MAX_PENDING_CALLS,
         )
-        self._server: _ThreadedUnixBridgeServer | None = None
+        self._server: _ThreadedLocalBridgeServer | None = None
+        self._endpoint: LocalEndpoint | None = None
         self._thread: threading.Thread | None = None
         self.request_logging_enabled = False
         self.response_logging_enabled = False
@@ -208,31 +216,36 @@ class BridgeService:
         self._started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._state = "starting"
         self._dispatcher.start()
-        server = _ThreadedUnixBridgeServer(str(path), _BridgeRequestHandler)
+        server = _ThreadedLocalBridgeServer(local_server_address(path), _BridgeRequestHandler)
         server.service = self
+        endpoint = local_endpoint_for_server(path, server)
         self._server = server
-        self._write_registry(path)
+        self._endpoint = endpoint
+        self._write_registry(endpoint)
         thread = threading.Thread(target=server.serve_forever, name="idac-bridge", daemon=True)
         thread.start()
         self._thread = thread
         self._state = "ready"
-        self._write_registry(path)
+        self._write_registry(endpoint)
 
     def stop(self) -> None:
         server = self._server
+        endpoint = self._endpoint
         self._state = "draining"
-        if server is not None:
-            self._write_registry(socket_path(os.getpid()))
+        if server is not None and endpoint is not None:
+            self._write_registry(endpoint)
             server.shutdown()
             server.server_close()
             self._server = None
             if not self._dispatcher.wait_for_idle(timeout=BRIDGE_STOP_DRAIN_TIMEOUT):
                 _bridge_log("GUI bridge drain timed out; forcing dispatcher shutdown")
         self._dispatcher.stop()
-        with contextlib.suppress(FileNotFoundError):
-            socket_path(os.getpid()).unlink()
+        if endpoint is not None and endpoint.socket_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                endpoint.socket_path.unlink()
         with contextlib.suppress(FileNotFoundError):
             registry_path(os.getpid()).unlink()
+        self._endpoint = None
         self._thread = None
         self._state = "stopped"
 
@@ -289,9 +302,10 @@ class BridgeService:
 
     def status_snapshot(self) -> dict[str, Any]:
         pid = os.getpid()
+        endpoint = self._endpoint or LocalEndpoint.unix(socket_path(pid))
         return {
             "pid": pid,
-            "socket_path": str(socket_path(pid)),
+            **endpoint.registry_fields(),
             "instance_id": self._instance_id,
             "state": self._state,
             "plugin_name": BRIDGE_PLUGIN_NAME,
@@ -309,11 +323,15 @@ class BridgeService:
         self.response_logging_enabled = bool(enabled)
         return self.response_logging_enabled
 
-    def _write_registry(self, sock_path: Path) -> None:
+    def _write_registry(self, endpoint: LocalEndpoint | Path) -> None:
+        normalized = endpoint if isinstance(endpoint, LocalEndpoint) else LocalEndpoint.unix(endpoint)
         payload = bridge_registry_payload(
             pid=os.getpid(),
-            socket_path=str(sock_path),
+            socket_path=None if normalized.socket_path is None else str(normalized.socket_path),
             started_at=self._started_at,
+            transport=normalized.transport,
+            host=normalized.host,
+            port=normalized.port,
         )
         payload["instance_id"] = self._instance_id
         payload["state"] = self._state

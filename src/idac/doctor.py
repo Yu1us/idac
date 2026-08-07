@@ -21,7 +21,7 @@ from .paths import (
     user_runtime_dir,
 )
 from .transport import gui, send_request
-from .transport.common import pid_is_live
+from .transport.common import LocalEndpoint, pid_is_live
 from .transport.idalib_common import bootstrap_idapro as _bootstrap_idapro
 from .transport.idalib_common import candidate_ida_dirs as _candidate_ida_dirs
 from .transport.schema import RequestEnvelope
@@ -629,7 +629,7 @@ def _registry_cleanup_entries(
         try:
             payload = json.loads(registry.read_text(encoding="utf-8"))
             pid = int(payload["pid"])
-            socket_path = Path(payload["socket_path"])
+            endpoint = LocalEndpoint.from_registry(payload)
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             removed = _safe_unlink(registry)
             entries.append(
@@ -643,67 +643,49 @@ def _registry_cleanup_entries(
             )
             continue
 
-        if not socket_path.exists():
+        if not endpoint.is_available():
             removed = _safe_unlink(registry)
             entries.append(
                 _cleanup_entry(
                     "registry",
                     registry,
                     "removed" if removed else "missing",
-                    f"missing socket {socket_path}",
+                    f"missing endpoint {endpoint.display()}",
                     backend=backend,
                 )
             )
             continue
 
-        if not pid_is_live(pid):
+        removal_reason = (
+            f"dead pid {pid}" if not pid_is_live(pid) else _non_gui_pid_reason(backend=backend, pid=pid)
+        )
+
+        if removal_reason is not None:
             removed = _safe_unlink(registry)
             entries.append(
                 _cleanup_entry(
                     "registry",
                     registry,
                     "removed" if removed else "missing",
-                    f"dead pid {pid}",
+                    removal_reason,
                     backend=backend,
                 )
             )
-            socket_removed = _safe_unlink(socket_path)
-            entries.append(
-                _cleanup_entry(
-                    "socket",
-                    socket_path,
-                    "removed" if socket_removed else "missing",
-                    f"dead pid {pid}",
-                    backend=backend,
+            if endpoint.socket_path is not None:
+                socket_removed = _safe_unlink(endpoint.socket_path)
+                entries.append(
+                    _cleanup_entry(
+                        "socket",
+                        endpoint.socket_path,
+                        "removed" if socket_removed else "missing",
+                        removal_reason,
+                        backend=backend,
+                    )
                 )
-            )
             continue
 
-        non_gui_reason = _non_gui_pid_reason(backend=backend, pid=pid)
-        if non_gui_reason is not None:
-            removed = _safe_unlink(registry)
-            entries.append(
-                _cleanup_entry(
-                    "registry",
-                    registry,
-                    "removed" if removed else "missing",
-                    non_gui_reason,
-                    backend=backend,
-                )
-            )
-            socket_removed = _safe_unlink(socket_path)
-            entries.append(
-                _cleanup_entry(
-                    "socket",
-                    socket_path,
-                    "removed" if socket_removed else "missing",
-                    non_gui_reason,
-                    backend=backend,
-                )
-            )
-            continue
-
-        live_socket_paths.add(socket_path)
+        if endpoint.socket_path is not None:
+            live_socket_paths.add(endpoint.socket_path)
         entries.append(_cleanup_entry("registry", registry, "kept", f"live pid {pid}", backend=backend))
     return entries, live_socket_paths
 

@@ -197,7 +197,7 @@ def test_idalib_backend_forwards_timeout(monkeypatch, tmp_path: Path) -> None:
         RequestEnvelope(op="database_info", backend="idalib", database="fixture.i64", timeout=1.5)
     )
 
-    assert seen["socket_path"] == instance.socket_path
+    assert seen["socket_path"] == instance.endpoint
     assert seen["timeout"] == 1.5
     assert seen["payload"] == {"version": 1, "op": "database_info", "params": {}}
     assert response["ok"] is True
@@ -237,7 +237,7 @@ def test_idalib_backend_uses_blocking_socket_by_default(monkeypatch, tmp_path: P
 
     response = IdaLibBackend().send(RequestEnvelope(op="database_info", backend="idalib", database="fixture.i64"))
 
-    assert seen["socket_path"] == instance.socket_path
+    assert seen["socket_path"] == instance.endpoint
     assert seen["timeout"] is None
     assert seen["payload"] == {"version": 1, "op": "database_info", "params": {}}
     assert response["ok"] is True
@@ -313,6 +313,7 @@ def test_idalib_new_instance_startup_uses_request_timeout(monkeypatch, tmp_path:
     }
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-domain socket test")
 def test_idalib_probe_timeout_treats_busy_daemon_as_reachable_without_resend(monkeypatch) -> None:
     # Real _socket_request against a real Unix socket. The server accepts and
     # reads each request but never replies, so the probe times out. A daemon
@@ -385,6 +386,7 @@ def test_idalib_probe_timeout_treats_busy_daemon_as_reachable_without_resend(mon
         assert json.loads(received[0])["op"] == "daemon_status"
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-domain socket test")
 def test_idalib_socket_request_does_not_resend_after_connection_reset() -> None:
     # The H2 hazard: the server reads the (possibly mutating) request, then
     # aborts the connection with RST. _socket_request must surface an error
@@ -457,6 +459,7 @@ def _refused_socket_instance(tmp_path: Path, pid: int) -> IdaLibInstance:
     )
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-domain socket test")
 def test_idalib_probe_refused_with_live_worker_pid_does_not_purge_instance_files(monkeypatch) -> None:
     # A live pid whose command line is the idalib worker, but whose socket
     # refuses the connection: a daemon shutting down or wedged. Its files must
@@ -477,6 +480,7 @@ def test_idalib_probe_refused_with_live_worker_pid_does_not_purge_instance_files
         assert instance.socket_path.exists()
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-domain socket test")
 def test_idalib_probe_failure_with_recycled_foreign_pid_purges_instance_files(monkeypatch) -> None:
     # A live pid whose command line is NOT the idalib worker: the original
     # daemon died and its pid was recycled. Purge so a fresh daemon can start,
@@ -492,6 +496,7 @@ def test_idalib_probe_failure_with_recycled_foreign_pid_purges_instance_files(mo
         assert not instance.socket_path.exists()
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-domain socket test")
 def test_idalib_probe_failure_with_dead_pid_purges_instance_files() -> None:
     with tempfile.TemporaryDirectory(prefix="idac-timeout-", dir="/tmp") as tmp:
         tmp_path = Path(tmp)
@@ -614,6 +619,7 @@ def test_idalib_ensure_instance_rechecks_under_lock_and_skips_double_start(monke
     assert finds == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX readiness pipe only")
 def test_idalib_daemon_startup_uses_readiness_pipe(monkeypatch, tmp_path: Path) -> None:
     class FakeProc:
         pid = 1234
@@ -667,6 +673,7 @@ def test_idalib_daemon_startup_uses_readiness_pipe(monkeypatch, tmp_path: Path) 
     assert "--ready-fd" in seen["cmd"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX readiness pipe only")
 def test_idalib_daemon_startup_retries_silent_first_import_exit(monkeypatch, tmp_path: Path) -> None:
     class FakeProc:
         def __init__(self, pid: int) -> None:
@@ -720,6 +727,7 @@ def test_idalib_daemon_startup_retries_silent_first_import_exit(monkeypatch, tmp
     assert procs[0].wait_timeouts == [0.5]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX readiness pipe only")
 def test_idalib_daemon_startup_timeout_terminates_worker(monkeypatch, tmp_path: Path) -> None:
     class FakeProc:
         pid = 1234
@@ -766,6 +774,7 @@ def test_idalib_daemon_startup_timeout_terminates_worker(monkeypatch, tmp_path: 
     assert proc.wait_timeouts == [5.0]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX readiness pipe only")
 def test_idalib_daemon_startup_terminates_worker_on_keyboard_interrupt(monkeypatch, tmp_path: Path) -> None:
     # Ctrl-C during the readiness wait (KeyboardInterrupt is a BaseException,
     # not Exception) must still reap the spawned daemon so it does not linger
@@ -806,6 +815,7 @@ def test_idalib_daemon_startup_terminates_worker_on_keyboard_interrupt(monkeypat
     assert proc.terminated is True
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX readiness pipe only")
 def test_idalib_daemon_startup_reads_stderr_when_worker_exits_before_readiness(monkeypatch, tmp_path: Path) -> None:
     class FakeStderrLog:
         closed = False

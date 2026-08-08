@@ -138,15 +138,17 @@ def pid_is_live(pid: int) -> bool:
 def pid_command_line(pid: int) -> str | None:
     """Return the process command line for ``pid`` when it can be queried safely."""
 
+    is_windows = os.name == "nt"
     command = (
         [
             "powershell.exe",
             "-NoProfile",
             "-NonInteractive",
             "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); "
             f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}').CommandLine",
         ]
-        if os.name == "nt"
+        if is_windows
         else ["ps", "-o", "args=", "-p", str(pid)]
     )
     try:
@@ -154,6 +156,8 @@ def pid_command_line(pid: int) -> str | None:
             command,
             capture_output=True,
             text=True,
+            encoding="utf-8" if is_windows else None,
+            errors="replace" if is_windows else None,
             check=False,
         )
     except OSError:

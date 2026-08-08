@@ -184,6 +184,7 @@ def _load_instance(
     path: Path,
     *,
     warnings: list[str] | None = None,
+    expected_pid: int | None = None,
 ) -> BridgeInstance | None:
     """Load one registry file, purging obviously stale entries on the way."""
 
@@ -197,6 +198,9 @@ def _load_instance(
             "ignored unreadable or malformed GUI bridge registry",
             registry_path=path,
         )
+        return None
+
+    if expected_pid is not None and pid != expected_pid:
         return None
 
     if not endpoint.is_available():
@@ -342,12 +346,13 @@ def _probe_instance_status(instance: BridgeInstance, *, timeout: float | None) -
 def _discovered_instances(
     *,
     warnings: list[str] | None = None,
+    expected_pid: int | None = None,
 ) -> list[BridgeInstance]:
     """Return GUI bridge instances discovered from registry files only."""
 
     instances: list[BridgeInstance] = []
     for registry in bridge_registry_paths():
-        instance = _load_instance(registry, warnings=warnings)
+        instance = _load_instance(registry, warnings=warnings, expected_pid=expected_pid)
         if instance is not None:
             instances.append(instance)
     return instances
@@ -538,6 +543,18 @@ def _explicit_instance_match(instance: BridgeInstance, selector_text: str) -> bo
     return bool(sep and pid_text == str(instance.pid))
 
 
+def _explicit_selector_pid(selector_text: str) -> int | None:
+    """Extract the instance pid from an explicit pid or global-target selector."""
+
+    pid_text, sep, rest = selector_text.partition(":")
+    candidate = rest if sep and pid_text == "pid" else pid_text
+    try:
+        pid = int(candidate)
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
 def choose_instance(
     selector: str | None,
     *,
@@ -546,10 +563,12 @@ def choose_instance(
 ) -> tuple[BridgeInstance, str | None]:
     """Resolve a user selector to a specific GUI bridge instance and target."""
 
-    discovered = _discovered_instances(warnings=warnings)
+    selector_text = "" if selector in (None, "") else str(selector).strip()
+    expected_pid = _explicit_selector_pid(selector_text) if selector_text else None
+    discovered = _discovered_instances(warnings=warnings, expected_pid=expected_pid)
     if not discovered:
         raise _selection_error("No running IDA GUI bridge instances found", warnings=warnings)
-    if selector in (None, ""):
+    if not selector_text:
         instances = _live_instances(timeout=timeout, warnings=warnings)
         if not instances:
             raise _selection_error("No running IDA GUI bridge instances found", warnings=warnings)
@@ -557,7 +576,6 @@ def choose_instance(
             return instances[0], None
         raise RuntimeError("Multiple running IDA GUI bridge instances found; pass -c pid:<pid>")
 
-    selector_text = str(selector).strip()
     explicit_matches = [instance for instance in discovered if _explicit_instance_match(instance, selector_text)]
     if len(explicit_matches) == 1:
         validated = _probe_discovered_instance(explicit_matches[0], timeout=timeout, warnings=warnings)

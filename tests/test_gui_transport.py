@@ -132,14 +132,21 @@ def test_choose_instance_accepts_local_selector(monkeypatch, tmp_path: Path) -> 
     assert target == "active"
 
 
-def test_choose_instance_pid_selector_skips_unrelated_bridge_probes(monkeypatch, tmp_path: Path) -> None:
+def test_choose_instance_pid_selector_skips_unrelated_bridge_validation(monkeypatch, tmp_path: Path) -> None:
     registries = [
         _write_instance(tmp_path, 14679, module="tiny"),
         _write_instance(tmp_path, 14741, module="tiny.stripped"),
     ]
     monkeypatch.setattr(gui, "bridge_registry_paths", lambda: registries)
     monkeypatch.setattr(gui, "pid_is_live", lambda pid: pid in {14679, 14741})
-    monkeypatch.setattr(gui, "_pid_non_gui_bridge_reason", lambda pid: None)
+    validated_pids: list[int] = []
+
+    def fake_pid_reason(pid: int) -> None:
+        validated_pids.append(pid)
+        if pid == 14679:
+            raise AssertionError("unrelated instance should not be validated")
+
+    monkeypatch.setattr(gui, "_pid_non_gui_bridge_reason", fake_pid_reason)
     seen: list[tuple[int, str]] = []
 
     def fake_send(instance: gui.BridgeInstance, request, *, connect_retries: int = 4):
@@ -156,6 +163,7 @@ def test_choose_instance_pid_selector_skips_unrelated_bridge_probes(monkeypatch,
 
     assert instance.pid == 14741
     assert target == "active"
+    assert validated_pids == [14741]
     assert seen == [(14741, "bridge_status")]
 
 

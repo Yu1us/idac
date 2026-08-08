@@ -12,7 +12,7 @@ import pytest
 
 from idac import paths
 from idac.metadata import bridge_registry_payload, idalib_registry_payload
-from idac.transport import gui, idalib
+from idac.transport import common, gui, idalib
 from idac.transport.common import (
     LOCAL_STREAM_USES_UNIX,
     LocalEndpoint,
@@ -163,6 +163,29 @@ def test_windows_pid_liveness_does_not_use_os_kill() -> None:
     proc = subprocess.Popen([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "exit 0"])
     proc.wait(timeout=10.0)
     assert pid_is_live(proc.pid) is False
+
+
+def test_windows_pid_command_line_forces_utf8_powershell_output(monkeypatch) -> None:
+    seen_commands: list[list[str]] = []
+    seen_kwargs: list[dict[str, object]] = []
+
+    def fake_run(command, **kwargs):
+        seen_commands.append(command)
+        seen_kwargs.append(kwargs)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout='"C:\\Program Files\\IDA 专业版\\ida.exe"\n',
+            stderr="",
+        )
+
+    monkeypatch.setattr(common.os, "name", "nt")
+    monkeypatch.setattr(common.subprocess, "run", fake_run)
+
+    assert common.pid_command_line(3196) == '"C:\\Program Files\\IDA 专业版\\ida.exe"'
+    assert "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()" in seen_commands[0][-1]
+    assert seen_kwargs[0]["encoding"] == "utf-8"
+    assert seen_kwargs[0]["errors"] == "replace"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows console launcher path only")
